@@ -21,7 +21,7 @@
     "debugger"
   ],
   "host_permissions": [
-    "http://192.168.0.81/*"
+    "http://192.168.0.82/*"
   ],
   "action": {
     "default_popup": "popup.html"

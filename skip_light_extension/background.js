@@ -23,7 +23,7 @@
 // so its address stays put. Add entries here AND to host_permissions in
 // manifest.json. Each board still needs its own -DDEVICE_INDEX=N for mDNS/OTA.
 const ESP32_URLS = [
-  "http://192.168.0.81", // Waveshare Touch LCD 1.47
+  "http://192.168.0.82", // Waveshare Touch LCD 1.47
 ];
 
 // The board answers in tens of milliseconds on a LAN; a second is ~30x headroom.
