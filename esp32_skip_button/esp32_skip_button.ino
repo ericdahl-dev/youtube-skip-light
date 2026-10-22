@@ -14,7 +14,8 @@
 //   GET /mode?m=skip|back|idle -> extension reports what the button should do
 //   GET /skip?state=1|0        -> legacy alias: 1 = skip mode, 0 = idle
 //   GET /poll                  -> extension polls; "1" once after a press
-//   GET /                      -> human-readable status page
+//   GET /                      -> human-readable status page (+ color form)
+//   GET /colors?skip_bg=#rrggbb&skip_fg=..&back_bg=..&back_fg=.. -> screen colors
 //
 // Builds for either board; pins come from the core's variant header where
 // available, so add a board by adding an #elif rather than editing the logic.
@@ -45,6 +46,7 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
+#include <Preferences.h>
 #include "secrets.h"
 #include "skip_display.h"
 
@@ -228,9 +230,72 @@ void handlePoll() {
   }
 }
 
+#ifdef HAS_TOUCH_DISPLAY
+// Screen colors as 0xRRGGBB, in the order display_set_colors() takes them.
+// Persisted in NVS so they survive reboot and OTA; edited from the status page.
+const char *const COLOR_KEYS[4] = {"skip_bg", "skip_fg", "back_bg", "back_fg"};
+uint32_t screenColors[4] = {0x00FF00, 0x000000, 0xFF0000, 0xFFFFFF};
+
+void applyColors() {
+  display_set_colors(screenColors[0], screenColors[1], screenColors[2], screenColors[3]);
+}
+
+void loadColors() {
+  Preferences prefs;
+  if (prefs.begin("colors", true)) {  // read-only; fails harmlessly before first save
+    for (int i = 0; i < 4; i++) {
+      screenColors[i] = prefs.getUInt(COLOR_KEYS[i], screenColors[i]);
+    }
+    prefs.end();
+  }
+  applyColors();
+}
+
+// Strictly "#rrggbb". Anything else is rejected, not coerced: this is input
+// from any device on the network.
+bool parseColor(const String &s, uint32_t *out) {
+  if (s.length() != 7 || s[0] != '#') return false;
+  for (int i = 1; i < 7; i++) {
+    if (!isxdigit((unsigned char)s[i])) return false;
+  }
+  *out = strtoul(s.c_str() + 1, NULL, 16);
+  return true;
+}
+
+// GET /colors?skip_bg=#rrggbb&skip_fg=...&back_bg=...&back_fg=...
+// All four are required, so a bad request never leaves a half-applied set.
+void handleColors() {
+  uint32_t next[4];
+  for (int i = 0; i < 4; i++) {
+    if (!parseColor(server.arg(COLOR_KEYS[i]), &next[i])) {
+      server.send(400, "text/plain", String("bad or missing ") + COLOR_KEYS[i]);
+      return;
+    }
+  }
+  Preferences prefs;
+  if (!prefs.begin("colors", false)) {
+    server.send(500, "text/plain", "nvs open failed");
+    return;
+  }
+  for (int i = 0; i < 4; i++) {
+    screenColors[i] = next[i];
+    prefs.putUInt(COLOR_KEYS[i], next[i]);
+  }
+  prefs.end();
+  applyColors();
+  showMode();  // repaint now, not on the next mode change
+  server.sendHeader("Location", "/");
+  server.send(303, "text/plain", "saved");
+}
+#endif
+
 void handleRoot() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
-  String body = "YouTube Skip Button\n";
+  // HTML now, but the status lines are unchanged inside <pre>: the subnet scan
+  // greps them for "ssid:" and "host:".
+  String body = "<!doctype html><meta name=viewport content=\"width=device-width\">"
+                "<title>Skip Button</title><pre>";
+  body += "YouTube Skip Button\n";
   body += "host: " + String(deviceHost) + ".local\n";
   body += "ip: " + WiFi.localIP().toString() + "\n";
   body += "rssi: " + String(WiFi.RSSI()) + " dBm\n";
@@ -246,7 +311,19 @@ void handleRoot() {
   body += "touchPresses: " + String(display_touch_presses()) + "\n";
   body += "touchZeros: " + String(display_touch_zeros()) + "\n";
 #endif
-  server.send(200, "text/plain", body);
+  body += "</pre>";
+#ifdef HAS_TOUCH_DISPLAY
+  static const char *const LABELS[4] = {"SKIP background", "SKIP text", "BACK background", "BACK text"};
+  body += "<form action=/colors>";
+  for (int i = 0; i < 4; i++) {
+    char hex[8];
+    snprintf(hex, sizeof(hex), "#%06lx", (unsigned long)screenColors[i]);
+    body += "<label><input type=color name=" + String(COLOR_KEYS[i]) + " value=" + hex +
+            "> " + LABELS[i] + "</label><br>";
+  }
+  body += "<button>Save</button></form>";
+#endif
+  server.send(200, "text/html", body);
 }
 
 // GET /scan — every AP visible FROM THE BOARD, strongest first.
@@ -373,6 +450,7 @@ void setup() {
 
 #ifdef HAS_TOUCH_DISPLAY
   display_begin();
+  loadColors();
 #endif
 
   connectWifi();
@@ -391,6 +469,9 @@ void setup() {
   server.on("/mode", handleMode);
   server.on("/scan", handleScan);
   server.on("/poll", handlePoll);
+#ifdef HAS_TOUCH_DISPLAY
+  server.on("/colors", handleColors);
+#endif
   server.begin();
   Serial.println("HTTP server started");
 }

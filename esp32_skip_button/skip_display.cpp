@@ -66,6 +66,22 @@ static LGFX s_lcd;
 static int s_lastMode = -1;
 static char s_lastStatus[40] = {0};
 
+// 0xRRGGBB, set from the web page via display_set_colors(); these are the defaults.
+static uint32_t s_skipBg = 0x00FF00, s_skipFg = 0x000000;
+static uint32_t s_backBg = 0xFF0000, s_backFg = 0xFFFFFF;
+
+static uint16_t rgb565(uint32_t rgb) {
+  return s_lcd.color565((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+
+void display_set_colors(uint32_t skip_bg, uint32_t skip_fg, uint32_t back_bg, uint32_t back_fg) {
+  s_skipBg = skip_bg;
+  s_skipFg = skip_fg;
+  s_backBg = back_bg;
+  s_backFg = back_fg;
+  s_lastMode = -1;
+}
+
 static bool s_fingerDown = false;
 
 // Bench-observable counters, surfaced on the HTTP status page so touch health
@@ -151,24 +167,24 @@ void display_render(int mode, const char *status) {
   }
 
   const int h = s_lcd.height();
-  unsigned long bg = TFT_BLACK;
+  // uint16_t on purpose: LovyanGFX reads a 32-bit color as RGB888, so an
+  // RGB565 value held in a long paints the wrong channels (red shows green).
+  uint16_t bg = TFT_BLACK;
 
   if (mode == 1) {
-    // Green field, black text — readable across a room and unmistakable.
+    // Solid field (green/black by default) — readable across a room and unmistakable.
     // Size 8 = 48x64 px glyphs, so "SKIP" is 192 px of the 320 px width.
-    bg = TFT_GREEN;
+    bg = rgb565(s_skipBg);
     s_lcd.fillScreen(bg);
-    s_lcd.setTextColor(TFT_BLACK, bg);
+    s_lcd.setTextColor(rgb565(s_skipFg), bg);
     center_text("SKIP", h / 2 - 55, 8);
     center_text("tap to skip", h / 2 + 25, 2);
   } else if (mode == 2) {
-    // Blue field, white text — the same treatment SKIP gets, so the two armed
-    // states read as siblings and the color alone tells you which one you are
-    // in. 0x041F is a bright azure rather than TFT_BLUE (0x001F), which is dark
-    // enough that text on it is a squint.
-    bg = 0x041F;
+    // Same treatment SKIP gets (red/white by default), so the two armed states
+    // read as siblings and the color alone tells you which one you are in.
+    bg = rgb565(s_backBg);
     s_lcd.fillScreen(bg);
-    s_lcd.setTextColor(TFT_WHITE, bg);
+    s_lcd.setTextColor(rgb565(s_backFg), bg);
     center_text("BACK", h / 2 - 55, 8);
     center_text("tap for prev video", h / 2 + 25, 2);
   } else {
