@@ -28,6 +28,10 @@ void display_render(int mode, const char *status);
 // Forces a repaint on the next display_render().
 void display_set_colors(uint32_t skip_bg, uint32_t skip_fg, uint32_t back_bg, uint32_t back_fg);
 
+// Color ramp grid (see skip_display.cpp), held for 15 s. Lets a human check
+// channel order and that in-between levels render distinctly.
+void display_test_pattern(void);
+
 // Full-screen message, for states with no skip involved (connecting, OTA).
 void display_message(const char *line1, const char *line2, unsigned long color);
 

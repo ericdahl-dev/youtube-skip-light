@@ -7,10 +7,13 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 #include "axs5106l.h"
+#include "skip_colors.h"
 
 // ---- Panel -----------------------------------------------------------------
 // Waveshare ESP32-S3-Touch-LCD-1.47. The panel controller is a JD9853, but it
 // takes the ST7789 command set, so LovyanGFX's Panel_ST7789 drives it directly.
+// Waveshare's own JD9853 init was tried and reverted: it made in-between
+// shades distinct but washed yellow out to near-white, which looked worse.
 //
 // 172x320 visible inside 240x320 of controller RAM, hence offset_x = 34. Get
 // that offset wrong and everything renders shifted with a color band down one
@@ -70,8 +73,32 @@ static char s_lastStatus[40] = {0};
 static uint32_t s_skipBg = 0x00FF00, s_skipFg = 0x000000;
 static uint32_t s_backBg = 0xFF0000, s_backFg = 0xFFFFFF;
 
+// Channel order of the glass. Check with /testpattern: if the bar labeled R
+// shows blue, set PANEL_BGR. Every user color goes through rgb565() below.
+static const int PANEL_ORDER = PANEL_RGB;
+
 static uint16_t rgb565(uint32_t rgb) {
-  return s_lcd.color565((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+  return rgb888_to_565(rgb, PANEL_ORDER);
+}
+
+// While a test pattern is up, display_render() leaves the screen alone.
+static unsigned long s_holdUntil = 0;
+
+// Rows: red, green, blue, then red added to full green. Columns: 0/25/50/75/100%.
+// On a correctly tuned panel every cell in a row looks different.
+void display_test_pattern(void) {
+  static const uint32_t rows[4][2] = {  // {per-step channel, fixed base}
+      {0x010000, 0}, {0x000100, 0}, {0x000001, 0}, {0x010000, 0x00FF00}};
+  static const uint8_t steps[5] = {0x00, 0x40, 0x80, 0xC0, 0xFF};
+  const int cw = s_lcd.width() / 5, rh = s_lcd.height() / 4;
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 5; c++) {
+      uint32_t rgb = rows[r][1] | rows[r][0] * steps[c];
+      s_lcd.fillRect(c * cw, r * rh, cw, rh, rgb565(rgb));
+    }
+  }
+  s_holdUntil = millis() + 15000;
+  s_lastMode = -1;  // repaint the real screen once the hold ends
 }
 
 void display_set_colors(uint32_t skip_bg, uint32_t skip_fg, uint32_t back_bg, uint32_t back_fg) {
@@ -157,6 +184,10 @@ void display_message(const char *line1, const char *line2, unsigned long color) 
 }
 
 void display_render(int mode, const char *status) {
+  if (s_holdUntil) {
+    if ((long)(millis() - s_holdUntil) < 0) return;
+    s_holdUntil = 0;
+  }
   if (mode == s_lastMode && status && strncmp(status, s_lastStatus, sizeof(s_lastStatus) - 1) == 0) {
     return;  // nothing changed
   }
@@ -170,13 +201,15 @@ void display_render(int mode, const char *status) {
   // uint16_t on purpose: LovyanGFX reads a 32-bit color as RGB888, so an
   // RGB565 value held in a long paints the wrong channels (red shows green).
   uint16_t bg = TFT_BLACK;
+  uint16_t fg = 0x7BEF;  // status line; armed screens use their own text color
 
   if (mode == 1) {
     // Solid field (green/black by default) — readable across a room and unmistakable.
     // Size 8 = 48x64 px glyphs, so "SKIP" is 192 px of the 320 px width.
     bg = rgb565(s_skipBg);
     s_lcd.fillScreen(bg);
-    s_lcd.setTextColor(rgb565(s_skipFg), bg);
+    fg = rgb565(s_skipFg);
+    s_lcd.setTextColor(fg, bg);
     center_text("SKIP", h / 2 - 55, 8);
     center_text("tap to skip", h / 2 + 25, 2);
   } else if (mode == 2) {
@@ -184,7 +217,8 @@ void display_render(int mode, const char *status) {
     // read as siblings and the color alone tells you which one you are in.
     bg = rgb565(s_backBg);
     s_lcd.fillScreen(bg);
-    s_lcd.setTextColor(rgb565(s_backFg), bg);
+    fg = rgb565(s_backFg);
+    s_lcd.setTextColor(fg, bg);
     center_text("BACK", h / 2 - 55, 8);
     center_text("tap for prev video", h / 2 + 25, 2);
   } else {
@@ -194,11 +228,9 @@ void display_render(int mode, const char *status) {
   }
 
   if (status && *status) {
-    s_lcd.setTextColor(0x7BEF, bg);
-    s_lcd.setTextSize(1);
-    int w = s_lcd.textWidth(status);
-    s_lcd.setCursor((s_lcd.width() - w) / 2, s_lcd.height() - 14);
-    s_lcd.print(status);
+    s_lcd.setTextColor(fg, bg);  // fixed gray vanished on some user backgrounds
+    // Size 2 (12x16 px): size 1 was ~1 mm tall on this panel and went unnoticed.
+    center_text(status, h - 26, 2);
   }
 }
 

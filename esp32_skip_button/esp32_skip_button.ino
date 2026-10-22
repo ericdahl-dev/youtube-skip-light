@@ -49,6 +49,7 @@
 #include <Preferences.h>
 #include "secrets.h"
 #include "skip_display.h"
+#include "skip_colors.h"
 
 // ---- Board-adaptive pins -----------------------------------------------
 #ifdef HAS_TOUCH_DISPLAY
@@ -234,17 +235,20 @@ void handlePoll() {
 // Screen colors as 0xRRGGBB, in the order display_set_colors() takes them.
 // Persisted in NVS so they survive reboot and OTA; edited from the status page.
 const char *const COLOR_KEYS[4] = {"skip_bg", "skip_fg", "back_bg", "back_fg"};
-uint32_t screenColors[4] = {0x00FF00, 0x000000, 0xFF0000, 0xFFFFFF};
+// Separate from screenColors, which NVS overwrites; the reset link needs these.
+static const uint32_t DEFAULT_COLORS[4] = {0x00FF00, 0x000000, 0xFF0000, 0xFFFFFF};
+uint32_t screenColors[4];
 
 void applyColors() {
   display_set_colors(screenColors[0], screenColors[1], screenColors[2], screenColors[3]);
 }
 
 void loadColors() {
+  memcpy(screenColors, DEFAULT_COLORS, sizeof(screenColors));
   Preferences prefs;
   if (prefs.begin("colors", true)) {  // read-only; fails harmlessly before first save
     for (int i = 0; i < 4; i++) {
-      screenColors[i] = prefs.getUInt(COLOR_KEYS[i], screenColors[i]);
+      screenColors[i] = prefs.getUInt(COLOR_KEYS[i], DEFAULT_COLORS[i]);
     }
     prefs.end();
   }
@@ -254,12 +258,13 @@ void loadColors() {
 // Strictly "#rrggbb". Anything else is rejected, not coerced: this is input
 // from any device on the network.
 bool parseColor(const String &s, uint32_t *out) {
-  if (s.length() != 7 || s[0] != '#') return false;
-  for (int i = 1; i < 7; i++) {
-    if (!isxdigit((unsigned char)s[i])) return false;
-  }
-  *out = strtoul(s.c_str() + 1, NULL, 16);
-  return true;
+  return parse_hex_color(s.c_str(), out);  // tested in test/test_colors.cpp
+}
+
+// GET /testpattern — color ramp grid on the glass for 15 s, to check panel tuning.
+void handleTestPattern() {
+  display_test_pattern();
+  server.send(200, "text/plain", "Ramp grid on screen for 15 s: rows R, G, B, R-on-green; columns 0/25/50/75/100%.\n");
 }
 
 // GET /colors?skip_bg=#rrggbb&skip_fg=...&back_bg=...&back_fg=...
@@ -284,17 +289,80 @@ void handleColors() {
   prefs.end();
   applyColors();
   showMode();  // repaint now, not on the next mode change
-  server.sendHeader("Location", "/");
+  server.sendHeader("Location", "/?saved=1");
   server.send(303, "text/plain", "saved");
 }
 #endif
 
 void handleRoot() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
-  // HTML now, but the status lines are unchanged inside <pre>: the subnet scan
-  // greps them for "ssid:" and "host:".
-  String body = "<!doctype html><meta name=viewport content=\"width=device-width\">"
-                "<title>Skip Button</title><pre>";
+  String body;
+  body.reserve(3072);  // one allocation instead of regrowing per append
+  body += "<!doctype html><meta name=viewport content=\"width=device-width\">"
+          "<title>Skip Button</title><style>"
+          "body{font:16px system-ui;margin:16px;max-width:360px;color-scheme:light dark}"
+          // cqi resolves against an ANCESTOR container, so the container is the fieldset, not .t
+          "fieldset{container-type:inline-size;border:1px solid #8886;border-radius:8px;margin:0 0 12px}"
+          ".t{aspect-ratio:320/172;display:flex;flex-direction:column;"
+          "justify-content:center;align-items:center;border-radius:6px;font:700 25cqi monospace;line-height:1.1}"
+          ".t small{font-size:6cqi;font-weight:400}"
+          "label{display:flex;gap:8px;align-items:center;min-height:44px}"
+          "input[type=color]{width:56px;height:36px}output{color:#c60}"
+          ".b{font-size:12px;background:#c60;color:#fff;border-radius:4px;padding:0 5px}"
+          "</style>";
+#ifdef HAS_TOUCH_DISPLAY
+  static const char *const NAMES[2] = {"SKIP", "BACK"};
+  static const char *const HINTS[2] = {"tap to skip", "tap for prev video"};
+  const String mode = String(modeName(buttonMode));
+  char hex[4][8];
+  for (int i = 0; i < 4; i++) {
+    snprintf(hex[i], sizeof(hex[i]), "#%06lx", (unsigned long)screenColors[i]);
+  }
+
+  if (server.hasArg("saved")) {
+    String upper = mode;
+    upper.toUpperCase();
+    body += String("<p role=status>Saved. The board is on <b>") + upper + "</b> now";
+    if (buttonMode == MODE_IDLE) {
+      body += "; both screens use the new colors next time they appear.</p>";
+    } else {
+      body += String(" and repainted. The ") + NAMES[buttonMode == MODE_SKIP ? 1 : 0] +
+              " screen uses the new colors next time it appears.</p>";
+    }
+  }
+
+  // One fieldset per screen: a tile painted in the saved colors (works without
+  // JS), then its pickers. The script only repaints locally; Save writes NVS once.
+  body += "<form action=/colors>";
+  const String ip = WiFi.localIP().toString();
+  for (int s = 0; s < 2; s++) {
+    const int bg = 2 * s, fg = 2 * s + 1;
+    const bool live = buttonMode == (s == 0 ? MODE_SKIP : MODE_BACK);
+    body += String("<fieldset><legend>") + NAMES[s] + (live ? " <span class=b>live</span>" : "") +
+            "</legend><div class=t style=\"background:" + hex[bg] + ";color:" + hex[fg] + "\">" +
+            NAMES[s] + "<small>" + HINTS[s] + "</small><small>" + ip + "</small></div>"
+            "<label><input type=color name=" + COLOR_KEYS[bg] + " value=" + hex[bg] + "> Background</label>"
+            "<label><input type=color name=" + COLOR_KEYS[fg] + " value=" + hex[fg] + "> Text</label>"
+            "<output></output></fieldset>";
+  }
+  body += "<button>Save</button></form><p><a href=\"/colors?";
+  for (int i = 0; i < 4; i++) {
+    char kv[24];
+    snprintf(kv, sizeof(kv), "%s%s=%%23%06lx", i ? "&amp;" : "", COLOR_KEYS[i],
+             (unsigned long)DEFAULT_COLORS[i]);
+    body += kv;
+  }
+  body += "\" onclick=\"return confirm('Reset all four colors?')\">Reset to defaults</a></p>"
+          "<script>function L(h){return[1,3,5].map(i=>{let c=parseInt(h.substr(i,2),16)/255;"
+          "return c<=.04045?c/12.92:((c+.055)/1.055)**2.4}).reduce((a,c,i)=>a+c*[.2126,.7152,.0722][i],0)}"
+          "function u(f){let[b,c]=f.querySelectorAll('input'),t=f.querySelector('.t'),x=L(b.value),y=L(c.value),"
+          "r=(Math.max(x,y)+.05)/(Math.min(x,y)+.05);t.style.background=b.value;t.style.color=c.value;"
+          "f.querySelector('output').textContent=r<3?'Low contrast ('+r.toFixed(1)+':1), hard to read across a room':''}"
+          "document.querySelectorAll('fieldset').forEach(f=>{u(f);f.oninput=()=>u(f)})</script>";
+#endif
+  // Status lines unchanged, just tucked under the form: the subnet scan greps
+  // the body for "ssid:" and "host:".
+  body += "<details><summary>Status</summary><pre>";
   body += "YouTube Skip Button\n";
   body += "host: " + String(deviceHost) + ".local\n";
   body += "ip: " + WiFi.localIP().toString() + "\n";
@@ -311,18 +379,8 @@ void handleRoot() {
   body += "touchPresses: " + String(display_touch_presses()) + "\n";
   body += "touchZeros: " + String(display_touch_zeros()) + "\n";
 #endif
-  body += "</pre>";
-#ifdef HAS_TOUCH_DISPLAY
-  static const char *const LABELS[4] = {"SKIP background", "SKIP text", "BACK background", "BACK text"};
-  body += "<form action=/colors>";
-  for (int i = 0; i < 4; i++) {
-    char hex[8];
-    snprintf(hex, sizeof(hex), "#%06lx", (unsigned long)screenColors[i]);
-    body += "<label><input type=color name=" + String(COLOR_KEYS[i]) + " value=" + hex +
-            "> " + LABELS[i] + "</label><br>";
-  }
-  body += "<button>Save</button></form>";
-#endif
+  body += "heap: " + String(ESP.getFreeHeap()) + "\n";
+  body += "</pre></details>";
   server.send(200, "text/html", body);
 }
 
@@ -471,6 +529,7 @@ void setup() {
   server.on("/poll", handlePoll);
 #ifdef HAS_TOUCH_DISPLAY
   server.on("/colors", handleColors);
+  server.on("/testpattern", handleTestPattern);
 #endif
   server.begin();
   Serial.println("HTTP server started");

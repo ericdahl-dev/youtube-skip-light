@@ -28,8 +28,10 @@ GPIO 1 on the Waveshare. Every button is in parallel — any of them queues a sk
 **LED colors** (screenless boards): off idle · green skip available · blue
 connecting · red WiFi lost · purple OTA.
 
-**Screen** (Waveshare): green "SKIP / tap to skip" when available, dim "no ad"
-otherwise, IP along the bottom.
+**Screen** (Waveshare): "SKIP / tap to skip" when available, "BACK" on Shorts,
+dim "no ad" otherwise, IP along the bottom. SKIP and BACK background and text
+colors are set from the board's web page (`http://<board-ip>/`) and saved on
+the board. `/testpattern` shows a color ramp grid for 15 s.
 
 The firmware always runs the low-power profile (WiFi modem sleep on, LED dim).
 That roughly halves idle current for battery use and costs up to ~100 ms per
@@ -41,6 +43,11 @@ The panel controller is a **JD9853**, not the ST7789 that most published
 pinouts for the similarly-named `ESP32-S3-LCD-1.47` claim — those pins are for a
 different board and will not work here. It accepts the ST7789 command set, so
 LovyanGFX's `Panel_ST7789` drives it.
+
+Known limit of the glass with this setup: red added to full green barely shows
+until it is near full strength, so `#80ff00` looks like `#00ff00`. Waveshare's
+own JD9853 init sequence fixes that but washes yellows out to near-white, which
+looked worse, so it was tried and reverted.
 
 | | Pin |
 |---|---|
