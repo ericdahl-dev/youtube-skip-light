@@ -9,6 +9,7 @@
         "*://www.youtube.com/*"
       ],
       "js": [
+        "mode_rules.js",
         "content.js"
       ],
       "run_at": "document_idle"

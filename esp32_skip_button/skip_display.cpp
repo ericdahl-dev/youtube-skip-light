@@ -7,6 +7,7 @@
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
 #include "axs5106l.h"
+#include "button_state.h"
 #include "skip_colors.h"
 
 // ---- Panel -----------------------------------------------------------------
@@ -69,9 +70,9 @@ static LGFX s_lcd;
 static int s_lastMode = -1;
 static char s_lastStatus[40] = {0};
 
-// 0xRRGGBB, set from the web page via display_set_colors(); these are the defaults.
-static uint32_t s_skipBg = 0x00FF00, s_skipFg = 0x000000;
-static uint32_t s_backBg = 0xFF0000, s_backFg = 0xFFFFFF;
+// 0xRRGGBB, set from the web page via display_set_colors().
+static uint32_t s_skipBg = DEFAULT_SCREEN_COLORS[0], s_skipFg = DEFAULT_SCREEN_COLORS[1];
+static uint32_t s_backBg = DEFAULT_SCREEN_COLORS[2], s_backFg = DEFAULT_SCREEN_COLORS[3];
 
 // Channel order of the glass. Check with /testpattern: if the bar labeled R
 // shows blue, set PANEL_BGR. Every user color goes through rgb565() below.
@@ -157,7 +158,7 @@ void display_begin(void) {
   s_lcd.fillScreen(TFT_BLACK);
   s_lcd.setTextColor(TFT_WHITE, TFT_BLACK);
   center_text("SKIP LIGHT", 55, 4);
-  s_lcd.setTextColor(0x7BEF, TFT_BLACK);
+  s_lcd.setTextColor(rgb565(COLOR_GRAY), TFT_BLACK);
   center_text("booting...", 110, 2);
 
   pinMode(TP_RST, OUTPUT);
@@ -171,14 +172,14 @@ void display_begin(void) {
   Serial.printf("display: up (%dx%d)\n", (int)s_lcd.width(), (int)s_lcd.height());
 }
 
-void display_message(const char *line1, const char *line2, unsigned long color) {
+void display_message(const char *line1, const char *line2, uint32_t rgb) {
   s_lastMode = -1;  // force a repaint next time state is rendered
   const int h = s_lcd.height();
   s_lcd.fillScreen(TFT_BLACK);
-  s_lcd.setTextColor((uint16_t)color, TFT_BLACK);
+  s_lcd.setTextColor(rgb565(rgb), TFT_BLACK);
   center_text(line1, h / 2 - 40, 5);
   if (line2 && *line2) {
-    s_lcd.setTextColor(0x7BEF, TFT_BLACK);
+    s_lcd.setTextColor(rgb565(COLOR_GRAY), TFT_BLACK);
     center_text(line2, h / 2 + 15, 2);
   }
 }
@@ -201,9 +202,9 @@ void display_render(int mode, const char *status) {
   // uint16_t on purpose: LovyanGFX reads a 32-bit color as RGB888, so an
   // RGB565 value held in a long paints the wrong channels (red shows green).
   uint16_t bg = TFT_BLACK;
-  uint16_t fg = 0x7BEF;  // status line; armed screens use their own text color
+  uint16_t fg = rgb565(COLOR_GRAY);  // status line; armed screens use their own text color
 
-  if (mode == 1) {
+  if (mode == MODE_SKIP) {
     // Solid field (green/black by default) — readable across a room and unmistakable.
     // Size 8 = 48x64 px glyphs, so "SKIP" is 192 px of the 320 px width.
     bg = rgb565(s_skipBg);
@@ -212,7 +213,7 @@ void display_render(int mode, const char *status) {
     s_lcd.setTextColor(fg, bg);
     center_text("SKIP", h / 2 - 55, 8);
     center_text("tap to skip", h / 2 + 25, 2);
-  } else if (mode == 2) {
+  } else if (mode == MODE_BACK) {
     // Same treatment SKIP gets (red/white by default), so the two armed states
     // read as siblings and the color alone tells you which one you are in.
     bg = rgb565(s_backBg);
@@ -223,7 +224,7 @@ void display_render(int mode, const char *status) {
     center_text("tap for prev video", h / 2 + 25, 2);
   } else {
     s_lcd.fillScreen(bg);
-    s_lcd.setTextColor(0x39E7, bg);  // dim grey
+    s_lcd.setTextColor(rgb565(COLOR_DIM_GRAY), bg);
     center_text("no ad", h / 2 - 28, 4);
   }
 

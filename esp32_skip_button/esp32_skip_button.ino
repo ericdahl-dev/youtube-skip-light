@@ -28,16 +28,12 @@
 //     FQBN esp32:esp32:esp32s3
 //     Optional external button on GPIO 4 to GND.
 //
-// LED colors:
-//   off        = idle, nothing to act on
-//   green      = Skip is available, press the button
-//   blue       = back mode: a press goes back a video, OR (before any mode is
-//                set) still connecting to WiFi. They cannot overlap: no mode
-//                arrives until the network is up.
-//   red        = WiFi lost
-//   purple     = OTA update in progress
+// Modules: button_state.h holds the mode and press rules (host-tested);
+// indicator.h is what the board shows, with one adapter per kind of board
+// (indicator_screen.cpp, indicator_led.cpp, which also lists the LED colors).
+// This sketch is the adapter between them and WiFi, HTTP, pins and millis().
 //
-// Runs the low-power profile unconditionally (WiFi modem sleep on, LED dim).
+// Battery boards run the low-power profile (WiFi modem sleep on, LED dim).
 // It roughly halves idle current for battery use, and costs up to ~100 ms of
 // extra latency per request — invisible here, since the extension polls every
 // 300 ms regardless.
@@ -48,23 +44,32 @@
 #include <ArduinoOTA.h>
 #include <Preferences.h>
 #include "secrets.h"
-#include "skip_display.h"
+#include "button_state.h"
+#include "indicator.h"
 #include "skip_colors.h"
+#include "skip_display.h"
 
-// ---- Board-adaptive pins -----------------------------------------------
+// ---- Board-adaptive pins and power -------------------------------------
+// The LED pin lives in indicator_led.cpp; only what the sketch drives is here.
+//
+// Modem sleep halves idle current but lets the WiFi stack stall the main loop
+// for tens of ms at a time — worse on a weak signal. On the touch board that
+// starves the I2C touch poll and drops taps, so keep the radio awake there;
+// its backlight dwarfs any sleep savings anyway. Battery boards keep sleep on.
 #ifdef HAS_TOUCH_DISPLAY
   // Waveshare ESP32-S3-Touch-LCD-1.47: the screen IS the indicator and the
   // touch panel IS the button. No RGB LED on this board — GPIO 38 is the
   // panel's SCK here, so writing "the LED pin" would fight the display.
   #define EXT_BTN_PIN 1  // spare broken-out pin; optional physical button
+  #define WIFI_MODEM_SLEEP false
 #elif defined(PIN_NEOPIXEL)
-  // Adafruit variants (QT Py) define these in pins_arduino.h.
-  #define LED_DATA_PIN PIN_NEOPIXEL
-  #define EXT_BTN_PIN  A0  // GPIO 4 isn't broken out on the QT Py
+  // Adafruit variants (QT Py) define PIN_NEOPIXEL in pins_arduino.h.
+  #define EXT_BTN_PIN A0  // GPIO 4 isn't broken out on the QT Py
+  #define WIFI_MODEM_SLEEP true
 #else
-  // Generic ESP32-S3 dev boards (Super Mini) put the WS2812 on GPIO 48.
-  #define LED_DATA_PIN 48
-  #define EXT_BTN_PIN  4
+  // Generic ESP32-S3 dev boards (Super Mini).
+  #define EXT_BTN_PIN 4
+  #define WIFI_MODEM_SLEEP true
 #endif
 
 const int BOOT_BTN_PIN = 0;  // onboard BOOT button, all boards
@@ -91,107 +96,27 @@ void buildDeviceHost() {
   }
 }
 
-// Onboard pixels are bright; this is easily visible indoors and gentle on a
-// battery. Raise it if the light needs to catch your eye across a room.
-const uint8_t LED_BRIGHTNESS = 20;
-
 WebServer server(80);
 
-// What the button will do if it is pressed right now.
-//
-// The firmware deliberately knows nothing about what these MEAN. It needs a
-// mode only to pick a color and to decide whether a press is worth queueing.
-// The extension is the only thing that can see the page, so it decides what an
-// arriving press actually does — which is why adding a mode later costs no
-// firmware change at all.
-enum ButtonMode {
-  MODE_IDLE = 0,  // nothing to act on; presses are dropped
-  MODE_SKIP = 1,  // ad on screen with a live Skip button
-  MODE_BACK = 2,  // a watch page, no ad: the press navigates back
-};
-
-// Held as an int, not a ButtonMode. The .ino preprocessor hoists generated
-// prototypes above this file's own declarations, so an enum-typed parameter
-// gets declared before the enum exists and fails to compile. The constants
-// above still give every assignment and comparison a name.
-int buttonMode = MODE_IDLE;
-bool pressPending = false;
-
-const char *modeName(int m) {
-  switch (m) {
-    case MODE_SKIP: return "skip";
-    case MODE_BACK: return "back";
-    default:        return "idle";
-  }
-}
-
-// Debounce, tracked per button so either can trigger a press
-struct Button {
-  int pin;
-  unsigned long lastDebounce;
-  int lastReading;
-  int stableState;
-};
-
-Button buttons[] = {
-  {BOOT_BTN_PIN, 0, HIGH, HIGH},
-  {EXT_BTN_PIN, 0, HIGH, HIGH},
-};
-const size_t BUTTON_COUNT = sizeof(buttons) / sizeof(buttons[0]);
-const unsigned long DEBOUNCE_MS = 50;
-
-// On screenless boards these drive the onboard RGB pixel. On the touch-LCD
-// board they're no-ops and the panel carries the same information, so callers
-// don't need to care which board they're on.
-void setLed(uint8_t r, uint8_t g, uint8_t b) {
-#ifdef HAS_TOUCH_DISPLAY
-  (void)r; (void)g; (void)b;
-#else
-  rgbLedWrite(LED_DATA_PIN, r, g, b);
-#endif
-}
+// Mode, queued press and debounce; see button_state.h. Order matches
+// button_debounce()'s index.
+button_state_t buttons;
+const int BUTTON_PINS[BUTTON_COUNT] = {BOOT_BTN_PIN, EXT_BTN_PIN};
 
 void showMode() {
-#ifdef HAS_TOUCH_DISPLAY
   char status[40];
   if (WiFi.status() == WL_CONNECTED) {
     snprintf(status, sizeof(status), "%s", WiFi.localIP().toString().c_str());
   } else {
     snprintf(status, sizeof(status), "wifi down");
   }
-  display_render((int)buttonMode, status);
-#else
-  switch (buttonMode) {
-    case MODE_SKIP:
-      setLed(0, LED_BRIGHTNESS, 0);  // green — the urgent one
-      break;
-    case MODE_BACK:
-      // Blue, matching the blue field the touch board shows, so the two kinds
-      // of board describe the same state the same way.
-      //
-      // NOTE: connectWifi() also shows blue on these screenless boards. The two
-      // never overlap in practice — no mode is set until WiFi is up — but if a
-      // steady blue is ever ambiguous to you, change the connecting color, not
-      // this one.
-      setLed(0, 0, LED_BRIGHTNESS);
-      break;
-    default:
-      setLed(0, 0, 0);
-      break;
-  }
-#endif
+  indicator_show_mode(buttons.mode, status);
 }
 
 void setMode(int next) {
-  if (next == buttonMode) return;
-  buttonMode = next;
+  if (!button_set_mode(&buttons, next)) return;
   showMode();
-  Serial.printf("mode: %s\n", modeName(buttonMode));
-
-  // Leaving idle-or-skip for anything else invalidates a queued press: it was
-  // aimed at whatever was on screen a moment ago, and acting on it now would
-  // fire at the wrong target.
-  if (buttonMode == MODE_IDLE) pressPending = false;
+  Serial.printf("mode: %s\n", button_mode_name(buttons.mode));
 }
 
 // Legacy endpoint. An older extension only knows about skip-or-nothing, so
@@ -209,34 +134,24 @@ void handleSkip() {
 void handleMode() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
   if (server.hasArg("m")) {
-    String m = server.arg("m");
-    if (m == "skip") {
-      setMode(MODE_SKIP);
-    } else if (m == "back") {
-      setMode(MODE_BACK);
-    } else {
-      setMode(MODE_IDLE);
-    }
+    setMode(button_mode_parse(server.arg("m").c_str()));
   }
-  server.send(200, "text/plain", modeName(buttonMode));
+  server.send(200, "text/plain", button_mode_name(buttons.mode));
 }
 
 void handlePoll() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
-  if (pressPending) {
-    pressPending = false;
-    server.send(200, "text/plain", "1");
-  } else {
-    server.send(200, "text/plain", "0");
-  }
+  server.send(200, "text/plain", button_take_press(&buttons) ? "1" : "0");
 }
 
+// ---- Screen board extras: colors page, test pattern, touch counters ------
+// The only board conditional outside the pin block. Screenless boards get the
+// empty stubs at the bottom, so handleRoot() and setup() stay unconditional.
 #ifdef HAS_TOUCH_DISPLAY
 // Screen colors as 0xRRGGBB, in the order display_set_colors() takes them.
 // Persisted in NVS so they survive reboot and OTA; edited from the status page.
+// Defaults are DEFAULT_SCREEN_COLORS in skip_colors.h; the reset link needs them.
 const char *const COLOR_KEYS[4] = {"skip_bg", "skip_fg", "back_bg", "back_fg"};
-// Separate from screenColors, which NVS overwrites; the reset link needs these.
-static const uint32_t DEFAULT_COLORS[4] = {0x00FF00, 0x000000, 0xFF0000, 0xFFFFFF};
 uint32_t screenColors[4];
 
 void applyColors() {
@@ -244,21 +159,15 @@ void applyColors() {
 }
 
 void loadColors() {
-  memcpy(screenColors, DEFAULT_COLORS, sizeof(screenColors));
+  memcpy(screenColors, DEFAULT_SCREEN_COLORS, sizeof(screenColors));
   Preferences prefs;
   if (prefs.begin("colors", true)) {  // read-only; fails harmlessly before first save
     for (int i = 0; i < 4; i++) {
-      screenColors[i] = prefs.getUInt(COLOR_KEYS[i], DEFAULT_COLORS[i]);
+      screenColors[i] = prefs.getUInt(COLOR_KEYS[i], DEFAULT_SCREEN_COLORS[i]);
     }
     prefs.end();
   }
   applyColors();
-}
-
-// Strictly "#rrggbb". Anything else is rejected, not coerced: this is input
-// from any device on the network.
-bool parseColor(const String &s, uint32_t *out) {
-  return parse_hex_color(s.c_str(), out);  // tested in test/test_colors.cpp
 }
 
 // GET /testpattern — color ramp grid on the glass for 15 s, to check panel tuning.
@@ -269,10 +178,12 @@ void handleTestPattern() {
 
 // GET /colors?skip_bg=#rrggbb&skip_fg=...&back_bg=...&back_fg=...
 // All four are required, so a bad request never leaves a half-applied set.
+// Strictly "#rrggbb" (parse_hex_color, tested): this is input from any device
+// on the network, so anything else is rejected, not coerced.
 void handleColors() {
   uint32_t next[4];
   for (int i = 0; i < 4; i++) {
-    if (!parseColor(server.arg(COLOR_KEYS[i]), &next[i])) {
+    if (!parse_hex_color(server.arg(COLOR_KEYS[i]).c_str(), &next[i])) {
       server.send(400, "text/plain", String("bad or missing ") + COLOR_KEYS[i]);
       return;
     }
@@ -292,6 +203,75 @@ void handleColors() {
   server.sendHeader("Location", "/?saved=1");
   server.send(303, "text/plain", "saved");
 }
+
+// The color form on the status page: one fieldset per screen.
+void appendColorForm(String &body) {
+  static const char *const NAMES[2] = {"SKIP", "BACK"};
+  static const char *const HINTS[2] = {"tap to skip", "tap for prev video"};
+  const String mode = String(button_mode_name(buttons.mode));
+  char hex[4][8];
+  for (int i = 0; i < 4; i++) {
+    snprintf(hex[i], sizeof(hex[i]), "#%06lx", (unsigned long)screenColors[i]);
+  }
+
+  if (server.hasArg("saved")) {
+    String upper = mode;
+    upper.toUpperCase();
+    body += String("<p role=status>Saved. The board is on <b>") + upper + "</b> now";
+    if (buttons.mode == MODE_IDLE) {
+      body += "; both screens use the new colors next time they appear.</p>";
+    } else {
+      body += String(" and repainted. The ") + NAMES[buttons.mode == MODE_SKIP ? 1 : 0] +
+              " screen uses the new colors next time it appears.</p>";
+    }
+  }
+
+  // One fieldset per screen: a tile painted in the saved colors (works without
+  // JS), then its pickers. The script only repaints locally; Save writes NVS once.
+  body += "<form action=/colors>";
+  const String ip = WiFi.localIP().toString();
+  for (int s = 0; s < 2; s++) {
+    const int bg = 2 * s, fg = 2 * s + 1;
+    const bool live = buttons.mode == (s == 0 ? MODE_SKIP : MODE_BACK);
+    body += String("<fieldset><legend>") + NAMES[s] + (live ? " <span class=b>live</span>" : "") +
+            "</legend><div class=t style=\"background:" + hex[bg] + ";color:" + hex[fg] + "\">" +
+            NAMES[s] + "<small>" + HINTS[s] + "</small><small>" + ip + "</small></div>"
+            "<label><input type=color name=" + COLOR_KEYS[bg] + " value=" + hex[bg] + "> Background</label>"
+            "<label><input type=color name=" + COLOR_KEYS[fg] + " value=" + hex[fg] + "> Text</label>"
+            "<output></output></fieldset>";
+  }
+  body += "<button>Save</button></form><p><a href=\"/colors?";
+  for (int i = 0; i < 4; i++) {
+    char kv[24];
+    snprintf(kv, sizeof(kv), "%s%s=%%23%06lx", i ? "&amp;" : "", COLOR_KEYS[i],
+             (unsigned long)DEFAULT_SCREEN_COLORS[i]);
+    body += kv;
+  }
+  body += "\" onclick=\"return confirm('Reset all four colors?')\">Reset to defaults</a></p>"
+          "<script>function L(h){return[1,3,5].map(i=>{let c=parseInt(h.substr(i,2),16)/255;"
+          "return c<=.04045?c/12.92:((c+.055)/1.055)**2.4}).reduce((a,c,i)=>a+c*[.2126,.7152,.0722][i],0)}"
+          "function u(f){let[b,c]=f.querySelectorAll('input'),t=f.querySelector('.t'),x=L(b.value),y=L(c.value),"
+          "r=(Math.max(x,y)+.05)/(Math.min(x,y)+.05);t.style.background=b.value;t.style.color=c.value;"
+          "f.querySelector('output').textContent=r<3?'Low contrast ('+r.toFixed(1)+':1), hard to read across a room':''}"
+          "document.querySelectorAll('fieldset').forEach(f=>{u(f);f.oninput=()=>u(f)})</script>";
+}
+
+void appendTouchStats(String &body) {
+  body += "touchPresses: " + String(display_touch_presses()) + "\n";
+  body += "touchZeros: " + String(display_touch_zeros()) + "\n";
+}
+
+// Before connectWifi(), so the first painted mode already uses saved colors.
+void screenExtrasBegin() {
+  loadColors();
+  server.on("/colors", handleColors);
+  server.on("/testpattern", handleTestPattern);
+}
+#else
+// Screenless boards: no colors to edit, no touch to count.
+void appendColorForm(String &) {}
+void appendTouchStats(String &) {}
+void screenExtrasBegin() {}
 #endif
 
 void handleRoot() {
@@ -310,56 +290,7 @@ void handleRoot() {
           "input[type=color]{width:56px;height:36px}output{color:#c60}"
           ".b{font-size:12px;background:#c60;color:#fff;border-radius:4px;padding:0 5px}"
           "</style>";
-#ifdef HAS_TOUCH_DISPLAY
-  static const char *const NAMES[2] = {"SKIP", "BACK"};
-  static const char *const HINTS[2] = {"tap to skip", "tap for prev video"};
-  const String mode = String(modeName(buttonMode));
-  char hex[4][8];
-  for (int i = 0; i < 4; i++) {
-    snprintf(hex[i], sizeof(hex[i]), "#%06lx", (unsigned long)screenColors[i]);
-  }
-
-  if (server.hasArg("saved")) {
-    String upper = mode;
-    upper.toUpperCase();
-    body += String("<p role=status>Saved. The board is on <b>") + upper + "</b> now";
-    if (buttonMode == MODE_IDLE) {
-      body += "; both screens use the new colors next time they appear.</p>";
-    } else {
-      body += String(" and repainted. The ") + NAMES[buttonMode == MODE_SKIP ? 1 : 0] +
-              " screen uses the new colors next time it appears.</p>";
-    }
-  }
-
-  // One fieldset per screen: a tile painted in the saved colors (works without
-  // JS), then its pickers. The script only repaints locally; Save writes NVS once.
-  body += "<form action=/colors>";
-  const String ip = WiFi.localIP().toString();
-  for (int s = 0; s < 2; s++) {
-    const int bg = 2 * s, fg = 2 * s + 1;
-    const bool live = buttonMode == (s == 0 ? MODE_SKIP : MODE_BACK);
-    body += String("<fieldset><legend>") + NAMES[s] + (live ? " <span class=b>live</span>" : "") +
-            "</legend><div class=t style=\"background:" + hex[bg] + ";color:" + hex[fg] + "\">" +
-            NAMES[s] + "<small>" + HINTS[s] + "</small><small>" + ip + "</small></div>"
-            "<label><input type=color name=" + COLOR_KEYS[bg] + " value=" + hex[bg] + "> Background</label>"
-            "<label><input type=color name=" + COLOR_KEYS[fg] + " value=" + hex[fg] + "> Text</label>"
-            "<output></output></fieldset>";
-  }
-  body += "<button>Save</button></form><p><a href=\"/colors?";
-  for (int i = 0; i < 4; i++) {
-    char kv[24];
-    snprintf(kv, sizeof(kv), "%s%s=%%23%06lx", i ? "&amp;" : "", COLOR_KEYS[i],
-             (unsigned long)DEFAULT_COLORS[i]);
-    body += kv;
-  }
-  body += "\" onclick=\"return confirm('Reset all four colors?')\">Reset to defaults</a></p>"
-          "<script>function L(h){return[1,3,5].map(i=>{let c=parseInt(h.substr(i,2),16)/255;"
-          "return c<=.04045?c/12.92:((c+.055)/1.055)**2.4}).reduce((a,c,i)=>a+c*[.2126,.7152,.0722][i],0)}"
-          "function u(f){let[b,c]=f.querySelectorAll('input'),t=f.querySelector('.t'),x=L(b.value),y=L(c.value),"
-          "r=(Math.max(x,y)+.05)/(Math.min(x,y)+.05);t.style.background=b.value;t.style.color=c.value;"
-          "f.querySelector('output').textContent=r<3?'Low contrast ('+r.toFixed(1)+':1), hard to read across a room':''}"
-          "document.querySelectorAll('fieldset').forEach(f=>{u(f);f.oninput=()=>u(f)})</script>";
-#endif
+  appendColorForm(body);
   // Status lines unchanged, just tucked under the form: the subnet scan greps
   // the body for "ssid:" and "host:".
   body += "<details><summary>Status</summary><pre>";
@@ -373,12 +304,9 @@ void handleRoot() {
   body += "ssid: " + WiFi.SSID() + "\n";
   body += "bssid: " + WiFi.BSSIDstr() + "\n";
   body += "channel: " + String(WiFi.channel()) + "\n";
-  body += "mode: " + String(modeName(buttonMode)) + "\n";
+  body += "mode: " + String(button_mode_name(buttons.mode)) + "\n";
   body += "uptime: " + String(millis() / 1000) + "s\n";
-#ifdef HAS_TOUCH_DISPLAY
-  body += "touchPresses: " + String(display_touch_presses()) + "\n";
-  body += "touchZeros: " + String(display_touch_zeros()) + "\n";
-#endif
+  appendTouchStats(body);
   body += "heap: " + String(ESP.getFreeHeap()) + "\n";
   body += "</pre></details>";
   server.send(200, "text/html", body);
@@ -423,25 +351,21 @@ void handleScan() {
 // PartitionScheme=min_spiffs. The board's default (tinyuf2_noota) has a single
 // 2.7 MB app partition and OTA silently has nowhere to write.
 //
-// LED during an update: purple = receiving, red = failed. On success the board
-// reboots and returns to its normal colors.
+// Indicator during an update: receiving, then failed if it fails. On success
+// the board reboots and returns to its normal colors.
 void setupOta() {
   ArduinoOTA.setHostname(deviceHost);
   ArduinoOTA.setPassword(OTA_PASSWORD);
 
   ArduinoOTA.onStart([]() {
-    setLed(LED_BRIGHTNESS, 0, LED_BRIGHTNESS);  // purple
-#ifdef HAS_TOUCH_DISPLAY
-    display_message("UPDATE", "receiving...", 0xF81F);  // magenta
-#endif
+    indicator_updating();
     Serial.println("OTA: start");
   });
   ArduinoOTA.onEnd([]() {
-    setLed(0, 0, 0);
     Serial.println("OTA: done, rebooting");
   });
   ArduinoOTA.onError([](ota_error_t err) {
-    setLed(LED_BRIGHTNESS, 0, 0);  // red
+    indicator_update_failed();
     Serial.printf("OTA: error %u\n", err);
   });
 
@@ -450,20 +374,9 @@ void setupOta() {
 }
 
 void connectWifi() {
-  setLed(0, 0, LED_BRIGHTNESS);  // blue while connecting
-#ifdef HAS_TOUCH_DISPLAY
-  display_message("WiFi", WIFI_SSID, 0x001F);  // blue
-#endif
+  indicator_connecting(WIFI_SSID);
   WiFi.mode(WIFI_STA);
-  // Modem sleep halves idle current but lets the WiFi stack stall the main loop
-  // for tens of ms at a time — worse on a weak signal. On the touch board that
-  // starves the I2C touch poll and drops taps, so keep the radio awake there;
-  // its backlight dwarfs any sleep savings anyway. Battery boards keep sleep on.
-#ifdef HAS_TOUCH_DISPLAY
-  WiFi.setSleep(false);
-#else
-  WiFi.setSleep(true);
-#endif
+  WiFi.setSleep(WIFI_MODEM_SLEEP);  // per board, see the pin block
   // Pick the STRONGEST access point, not the first one heard.
   //
   // The ESP32 default is WIFI_FAST_SCAN, which stops at the first AP matching
@@ -494,22 +407,11 @@ void connectWifi() {
 void setup() {
   Serial.begin(115200);
   buildDeviceHost();
+  button_state_init(&buttons);
 
-#ifdef NEOPIXEL_POWER
-  // The QT Py gates the NeoPixel's supply behind a separate pin. Without this
-  // the LED stays dark no matter what you write to the data pin.
-  pinMode(NEOPIXEL_POWER, OUTPUT);
-  digitalWrite(NEOPIXEL_POWER, NEOPIXEL_POWER_ON);
-#endif
-
-  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
-  pinMode(EXT_BTN_PIN, INPUT_PULLUP);
-  setLed(0, 0, 0);
-
-#ifdef HAS_TOUCH_DISPLAY
-  display_begin();
-  loadColors();
-#endif
+  for (int i = 0; i < BUTTON_COUNT; i++) pinMode(BUTTON_PINS[i], INPUT_PULLUP);
+  indicator_begin();
+  screenExtrasBegin();
 
   connectWifi();
 
@@ -527,10 +429,6 @@ void setup() {
   server.on("/mode", handleMode);
   server.on("/scan", handleScan);
   server.on("/poll", handlePoll);
-#ifdef HAS_TOUCH_DISPLAY
-  server.on("/colors", handleColors);
-  server.on("/testpattern", handleTestPattern);
-#endif
   server.begin();
   Serial.println("HTTP server started");
 }
@@ -541,40 +439,25 @@ void loop() {
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("WiFi lost; reconnecting");
-    setLed(LED_BRIGHTNESS, 0, 0);  // red
-#ifdef HAS_TOUCH_DISPLAY
-    display_message("WiFi", "reconnecting", 0xF800);  // red
-#endif
+    indicator_wifi_lost();
     WiFi.disconnect();
     connectWifi();
   }
 
-#ifdef HAS_TOUCH_DISPLAY
-  // Tapping the glass is the same gesture as pressing the button. Guarded by
-  // the mode so a stray tap with nothing on screen can't queue a stale press.
-  if (display_touched() && buttonMode != MODE_IDLE) {
-    pressPending = true;
-    Serial.printf("Touch -> queueing %s\n", modeName(buttonMode));
+  // Tapping the glass is the same gesture as pressing the button. touched()
+  // goes first and runs every loop so its finger-down edge state stays
+  // current; button_press() then drops the tap while idle, so a stray tap
+  // with nothing on screen can't queue a stale press.
+  if (indicator_touched() && button_press(&buttons)) {
+    Serial.printf("Touch -> queueing %s\n", button_mode_name(buttons.mode));
   }
-#endif
 
   // Debounced read; register a press on the HIGH -> LOW edge of either button
-  for (size_t i = 0; i < BUTTON_COUNT; i++) {
-    Button& btn = buttons[i];
-    int reading = digitalRead(btn.pin);
-    if (reading != btn.lastReading) {
-      btn.lastDebounce = millis();
+  const uint32_t now = millis();
+  for (int i = 0; i < BUTTON_COUNT; i++) {
+    if (button_debounce(&buttons, i, digitalRead(BUTTON_PINS[i]), now) && button_press(&buttons)) {
+      Serial.printf("Button (GPIO %d) pressed -> queueing %s\n",
+                    BUTTON_PINS[i], button_mode_name(buttons.mode));
     }
-    if (millis() - btn.lastDebounce > DEBOUNCE_MS) {
-      if (reading != btn.stableState) {
-        btn.stableState = reading;
-        if (btn.stableState == LOW && buttonMode != MODE_IDLE) {
-          pressPending = true;
-          Serial.printf("Button (GPIO %d) pressed -> queueing %s\n",
-                        btn.pin, modeName(buttonMode));
-        }
-      }
-    }
-    btn.lastReading = reading;
   }
 }

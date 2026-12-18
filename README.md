@@ -28,8 +28,8 @@ GPIO 1 on the Waveshare. Every button is in parallel — any of them queues a sk
 **LED colors** (screenless boards): off idle · green skip available · blue
 connecting · red WiFi lost · purple OTA.
 
-**Screen** (Waveshare): "SKIP / tap to skip" when available, "BACK" on Shorts,
-dim "no ad" otherwise, IP along the bottom. SKIP and BACK background and text
+**Screen** (Waveshare): "SKIP / tap to skip" when an ad can be skipped, "BACK"
+on Shorts or a watch page with somewhere to go back to, dim "no ad" otherwise, IP along the bottom. SKIP and BACK background and text
 colors are set from the board's web page (`http://<board-ip>/`) and saved on
 the board. `/testpattern` shows a color ramp grid for 15 s.
 
@@ -116,12 +116,17 @@ on success.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /` | Status (host, IP, RSSI, skip state, uptime) |
-| `GET /skip?state=1\|0` | Extension reports skip availability; drives the light |
+| `GET /` | Status page (host, IP, RSSI, mode, uptime); color settings on the Waveshare |
+| `GET /mode?m=skip\|back\|idle` | Extension sets the mode; replies with the mode now shown |
 | `GET /poll` | Returns `1` **once** after a press, then `0` |
+| `GET /skip?state=1\|0` | Legacy v1: same as `/mode?m=skip` / `idle` |
+| `GET /scan` | WiFi access points visible from the board |
+| `GET /colors?skip_bg=…` | Waveshare only: save SKIP/BACK background and text colors |
+| `GET /testpattern` | Waveshare only: color ramp grid for 15 s |
 
-`/poll` is read-once, so a press can't be consumed twice. The firmware only
-latches a press while `skipAvailable` is true, so idle presses are ignored.
+`/poll` is read-once, so a press can't be consumed twice. The board ignores
+presses while idle, and any mode change drops a queued press, so a press aimed
+at SKIP never fires as BACK. These rules live in `button_state.h`.
 
 ---
 
@@ -138,10 +143,12 @@ vX.Y loaded`) tells you which version a tab is running.
 
 ### Multiple boards
 
-`ESP32_URLS` in `background.js` lists every board. All are lit together and a
-press from any one skips. To add a board: add its URL there **and** a matching
-entry in `host_permissions` in `manifest.json` (`skipbutton3.local` is already
-authorised). Unreachable entries are harmless — they count as offline.
+`BoardLink.URLS` in `board_link.js` lists every board. All are lit together and
+a press from any one counts. To add a board: add its URL there **and** a
+matching entry in `host_permissions` in `manifest.json`; `test/manifest.test.js`
+fails if they drift. Unreachable entries are harmless — they count as offline.
+Each board's link is tracked on its own, so a board that reboots gets the
+current mode back on the next poll even while another board stays online.
 
 ---
 
@@ -170,16 +177,34 @@ YouTube is HTTPS, so a plain-HTTP `fetch` to `http://skipbutton.local` from
 
 | File | Role |
 |---|---|
-| `content.js` | Detects the Skip button, reports state, sends coordinates for a trusted click. No HTTP. |
-| `background.js` | Badge, all ESP32 HTTP across all boards, and the CDP trusted click. |
-| `popup.js` / `popup.html` | Virtual button and connection status. |
-| `skip_display.cpp/h` | Waveshare LCD + touch UI (compiled only under `HAS_TOUCH_DISPLAY`). |
-| `axs5106l.c/h` | AXS5106L touch report parser — pure, host-testable, no I²C. |
+Extension (`skip_light_extension/`):
 
-`content.js` polls `/poll` at 300 ms **only while that tab has a skip
-available**, and otherwise checks reachability every 15 s. That matters twice
-over: `/poll` is read-once, so a tab polling with no ad could swallow a press
-meant for the tab that has one; and each poll now fans out to every board.
+| File | Role |
+|---|---|
+| `mode_rules.js` | Pure decisions: a tab's mode from page facts, the board mode across tabs, which tab a press goes to. |
+| `board_link.js` | Per-board link state and the board list; `fetch` is passed in so tests use a fake. |
+| `content.js` | Reads page facts, finds the Skip button, does skip/back. No HTTP. |
+| `background.js` | Chrome adapter: badge, tab bookkeeping, press routing, the CDP trusted click. |
+| `popup.js` / `popup.html` | Virtual button and connection status. |
+| `test/` | `node --test skip_light_extension/test/*.test.js` (no npm install). |
+
+Firmware (`esp32_skip_button/`):
+
+| File | Role |
+|---|---|
+| `button_state.h` | Mode, queued press, read-once take, debounce — pure, host-tested. |
+| `skip_colors.h` | 0xRRGGBB → RGB565, `#rrggbb` parsing, default and status colors — pure, host-tested. |
+| `indicator.h` | What to show (mode, connecting, WiFi lost, updating); one adapter per board. |
+| `indicator_screen.cpp` | Waveshare adapter over `skip_display`. |
+| `indicator_led.cpp` | RGB LED adapter for the screenless boards. |
+| `skip_display.cpp/h` | Waveshare LCD + touch UI (compiled only under `HAS_TOUCH_DISPLAY`). |
+| `axs5106l.c/h` | AXS5106L touch report parser — pure, no I²C. |
+| `test/run.sh` | Builds and runs every host test (`test_*.cpp`) with the system `c++`. |
+
+Each YouTube tab polls through the service worker every 300 ms while it shows
+SKIP or BACK, and every 15 s while idle (to keep the popup's status fresh).
+`/poll` is read-once, so the service worker, not the tab, decides which tab a
+press goes to: a SKIP tab wins over a focused BACK tab.
 
 ---
 
@@ -212,7 +237,7 @@ after a long idle can be slow.
 
 **`skipbutton.local` stalls on a cold DNS cache.** First requests after a boot
 can time out, then everything works. If persistently unresolvable, hardcode IPs
-in `ESP32_URLS` and `manifest.json`, with DHCP reservations.
+in `BoardLink.URLS` and `manifest.json`, with DHCP reservations.
 
 **`secrets.h` holds your WiFi and OTA passwords in plaintext.** It's gitignored.
 The OTA password matters more than it looks — a board on battery across the

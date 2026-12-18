@@ -22,18 +22,22 @@
 
 console.log("[skip-light] content script v2.2 loaded — no page-context HTTP");
 
+// From mode_rules.js, which the manifest loads before this file.
+const { SKIP, BACK, IDLE } = ModeRules;
+
 const TICK_MS = 300;
 const ESP32_RETRY_MS = 15000; // how often to re-check the ESP32s while idle
 
 let skipAvailable = false;
-let mode = "idle";
+let mode = IDLE;
 let lastReported = null; // last mode sent to the service worker
 let esp32Online = false;
 let lastEsp32Attempt = 0;
 
-// Which detection tier last matched: 1 = known class, 2 = class/id contains
-// "skip", 3 = button text/aria says skip, null = nothing found. Anything above
-// 1 means YouTube has renamed things and the known selectors need updating.
+// Which detection tier the last tick matched: 1 = known class, 2 = class/id
+// contains "skip", 3 = button text/aria says skip, null = nothing found.
+// Anything above 1 means YouTube has renamed things and the known selectors
+// need updating. Set only by updateState, from findSkipButton's return value.
 let matchTier = null;
 let warnedTier = 0;
 
@@ -72,6 +76,8 @@ function adContainer() {
   return player.classList.contains("ad-showing") ? player : null;
 }
 
+// Returns { button, tier }; button is null (and tier null) when nothing matched.
+// No side effects, so any caller may use it without disturbing updateState.
 function findSkipButton() {
   // Tier 1 — exact known class names, searched document-wide. Detection must be
   // permissive: a missed ad simply fails to light, which defeats the feature.
@@ -80,18 +86,12 @@ function findSkipButton() {
   // ad-showing before it ever issues a real click, so a stray tier-1 match can
   // light the badge but can never produce an errant click.
   const known = document.querySelector(KNOWN_SELECTORS);
-  if (isVisible(known)) {
-    matchTier = 1;
-    return known;
-  }
+  if (isVisible(known)) return { button: known, tier: 1 };
 
   // Tiers 2-3 GUESS, so they are confined to the ad overlay — a fuzzy match on
   // the wrong element would become a real mouse click on whatever sits under it.
   const root = adContainer();
-  if (!root) {
-    matchTier = null;
-    return null;
-  }
+  if (!root) return { button: null, tier: null };
 
   const candidates = root.querySelectorAll('button, [role="button"]');
 
@@ -102,8 +102,7 @@ function findSkipButton() {
     const cls = c.getAttribute("class") || ""; // not .className: SVG gives an object
     const hay = `${cls} ${c.id || ""}`.toLowerCase();
     if (hay.includes("skip") && isVisible(c) && isButtonSized(c)) {
-      matchTier = 2;
-      return c;
+      return { button: c, tier: 2 };
     }
   }
 
@@ -111,13 +110,11 @@ function findSkipButton() {
   for (const c of candidates) {
     const txt = `${c.textContent || ""} ${c.getAttribute("aria-label") || ""}`.toLowerCase();
     if (SKIP_WORDS.some((w) => txt.includes(w)) && isVisible(c) && isButtonSized(c)) {
-      matchTier = 3;
-      return c;
+      return { button: c, tier: 3 };
     }
   }
 
-  matchTier = null;
-  return null;
+  return { button: null, tier: null };
 }
 
 // YouTube gates the Skip button on event.isTrusted, so nothing dispatched from
@@ -151,7 +148,7 @@ async function clickSkip() {
 
   try {
     for (let attempt = 1; attempt <= CLICK_ATTEMPTS; attempt++) {
-      const btn = findSkipButton();
+      const btn = findSkipButton().button;
 
       // Gone: either an earlier attempt landed, or the ad ended on its own.
       if (!isVisible(btn)) return attempt > 1;
@@ -180,7 +177,7 @@ async function clickSkip() {
 
     // Deliberately NOT clearing skip state here: the tick clears it when the
     // button actually disappears, so the lights reflect reality, not intent.
-    const landed = !isVisible(findSkipButton());
+    const landed = !isVisible(findSkipButton().button);
     if (!landed) {
       console.warn(`[skip-light] Skip still present after ${CLICK_ATTEMPTS} attempts`);
     }
@@ -238,7 +235,12 @@ function markOrphaned() {
   );
 }
 
-function updateState(available) {
+// Measure the page, decide the mode, and report it if it changed. Returns the
+// mode, so a caller that needs a fresh answer just calls this.
+function updateState() {
+  const found = findSkipButton();
+  matchTier = found.tier;
+  const available = isVisible(found.button);
   skipAvailable = available;
 
   // Surface selector rot the first time each tier is needed.
@@ -250,13 +252,14 @@ function updateState(available) {
     );
   }
 
-  const next = currentMode();
-  if (next === lastReported) return;
+  const next = ModeRules.tabMode(readFacts(available));
+  if (next === lastReported) return next;
   lastReported = next;
   mode = next;
 
   // Service worker owns the badge, the ESP32 lights, and press routing.
   send({ type: "modeState", mode });
+  return next;
 }
 
 // The tick fires every TICK_MS and does NOT await this, so without a guard a
@@ -267,56 +270,25 @@ function updateState(available) {
 // One in flight at a time makes a slow board cost a skipped tick, nothing more.
 let pollInFlight = false;
 
-// What a press should do right now.
-//
-// The ad checks come first and are deliberately conservative. An ad that is on
-// screen but not yet skippable (the countdown, or an unskippable one) reports
-// idle rather than back: a press there is almost certainly a mistimed skip, and
-// answering it by navigating away mid-ad would be a genuinely nasty surprise.
-//
-// Paused counts as back. The distinction that matters is ad vs no-ad, not
-// playing vs paused — a paused video is still a video you are sitting on.
-function currentMode() {
-  // A visible Skip button wins outright, and is checked FIRST.
-  //
-  // Do not be tempted to gate this on the player's ad-showing class. Detection
-  // is deliberately permissive: tier 1 searches the whole document WITHOUT the
-  // ad-showing guard, precisely because YouTube does not always set that class
-  // when a Skip button is up. Checking ad-showing first therefore reports
-  // "back" while a live Skip button sits on screen — and that is not merely the
-  // wrong color on the board. A press in that state calls history.back() and
-  // navigates away from the video instead of skipping the ad.
-  if (skipAvailable) return "skip";
-
-  // Shorts: back means "out of Shorts, to the home page", not the previous
-  // Short. The button is an exit for a kid who scrolled in, so it must not
-  // become a faster way to keep swiping. Checked before the ad guard on
-  // purpose: a sponsored Short is still a Short, and the exit should work
-  // there too.
-  if (onShorts()) return "back";
-
+// The page, reduced to the plain facts ModeRules.tabMode decides on. The rules
+// themselves — and why skip beats Shorts beats ad-showing — live in
+// mode_rules.js, where node tests pin them.
+function readFacts(skipVisible) {
   const player = document.querySelector(".html5-video-player");
-
-  // An ad is up but has no Skip button yet: the countdown, or an unskippable
-  // one. Deliberately idle rather than back — a press here is almost certainly
-  // a mistimed skip, and answering it by navigating away mid-ad is a nasty
-  // surprise.
-  if (player && player.classList.contains("ad-showing")) return "idle";
-
-  // Only a watch page. On the home page or a search results list there is no
-  // "previous video" that a press would sensibly return to.
-  if (!location.pathname.startsWith("/watch")) return "idle";
-  if (!document.querySelector("video")) return "idle";
-
-  // Nothing to go back TO: this tab was opened directly on the video, so
-  // history.back() would do nothing and the light would be lying.
-  if (history.length <= 1) return "idle";
-
-  return "back";
+  return {
+    skipVisible,
+    adShowing: !!player && player.classList.contains("ad-showing"),
+    path: location.pathname,
+    hasVideo: !!document.querySelector("video"),
+    historyLength: history.length,
+  };
 }
 
 function onShorts() {
-  return location.pathname.startsWith("/shorts/") && !!document.querySelector("video");
+  return ModeRules.onShorts({
+    path: location.pathname,
+    hasVideo: !!document.querySelector("video"),
+  });
 }
 
 // Navigating back is the whole point of back mode, and history.back() drives
@@ -370,17 +342,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   // rather than trusting the one attached to the message: it was measured a
   // poll ago, and an ad can start or end in that window.
   if (msg.type === "doPress") {
-    // Re-measure before deciding. currentMode() reads the cached skipAvailable,
-    // which is up to one tick (300 ms) old — long enough for a Skip button to
-    // have appeared, and acting on a stale read is exactly how a skip turns
-    // into an accidental navigation.
-    updateState(isVisible(findSkipButton()));
-    const now = currentMode();
-    if (now === "skip") {
+    // Re-measure before deciding. The cached mode is up to one tick (300 ms)
+    // old — long enough for a Skip button to have appeared, and acting on a
+    // stale read is exactly how a skip turns into an accidental navigation.
+    const now = updateState();
+    if (now === SKIP) {
       clickSkip().then((clicked) => sendResponse({ acted: clicked, mode: now }));
       return true;
     }
-    if (now === "back") {
+    if (now === BACK) {
       sendResponse({ acted: goBack(), mode: now });
       return false;
     }
@@ -391,19 +361,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 const observer = new MutationObserver(() => {
-  updateState(isVisible(findSkipButton()));
+  updateState();
 });
 observer.observe(document.body, { childList: true, subtree: true, attributes: true });
 
 setInterval(() => {
-  updateState(isVisible(findSkipButton()));
+  updateState();
 
   // Poll whenever this tab is armed for anything. Back mode means that is most
   // of the time you are watching, which is a real change in traffic: it used to
   // be a burst during ads only. Consuming another tab's press is no longer a
   // risk here, because this tab no longer acts on what it collects — see
   // pollEsp32.
-  if (mode !== "idle") {
+  if (mode !== IDLE) {
     pollEsp32();
   } else if (Date.now() - lastEsp32Attempt > ESP32_RETRY_MS) {
     pollEsp32(); // keeps the popup's connection status fresh

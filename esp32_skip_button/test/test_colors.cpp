@@ -57,7 +57,18 @@ static void half_red_on_green_stays_distinct_from_pure_green() {
   CHECK_EQ(rgb888_to_565(0x00FF00, PANEL_RGB), 0x07E0);
 }
 
+// Status colors used to be RGB565 literals that skipped PANEL_ORDER. As
+// 0xRRGGBB they go through rgb565(); on the RGB glass they must not change.
+static void status_colors_keep_their_old_rgb565_values() {
+  CHECK_EQ(rgb888_to_565(COLOR_UPDATING, PANEL_RGB), 0xF81F);
+  CHECK_EQ(rgb888_to_565(COLOR_CONNECTING, PANEL_RGB), 0x001F);
+  CHECK_EQ(rgb888_to_565(COLOR_WIFI_LOST, PANEL_RGB), 0xF800);
+  CHECK_EQ(rgb888_to_565(COLOR_GRAY, PANEL_RGB), 0x7BEF);
+  CHECK_EQ(rgb888_to_565(COLOR_DIM_GRAY, PANEL_RGB), 0x39E7);
+}
+
 int main() {
+  status_colors_keep_their_old_rgb565_values();
   half_red_on_green_stays_distinct_from_pure_green();
   neutrals_look_the_same_in_either_order();
   primaries_land_in_their_rgb565_channels();

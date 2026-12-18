@@ -20,8 +20,8 @@ void display_begin(void);
 // Repaint for the current state. Cheap to call repeatedly — it only redraws
 // when something actually changed.
 //
-// mode matches ButtonMode in the sketch: 0 idle, 1 skip, 2 back. Passed as an
-// int rather than the enum so this header stays free of the sketch's types.
+// mode is MODE_IDLE/MODE_SKIP/MODE_BACK from button_state.h, passed as an int
+// like everywhere else (see the hoisting note there).
 void display_render(int mode, const char *status);
 
 // Background and text colors for the skip and back screens, as 0xRRGGBB.
@@ -33,7 +33,8 @@ void display_set_colors(uint32_t skip_bg, uint32_t skip_fg, uint32_t back_bg, ui
 void display_test_pattern(void);
 
 // Full-screen message, for states with no skip involved (connecting, OTA).
-void display_message(const char *line1, const char *line2, unsigned long color);
+// color is 0xRRGGBB, converted like every other color so PANEL_ORDER applies.
+void display_message(const char *line1, const char *line2, uint32_t color);
 
 // True once per new finger-down. Returns false while a finger stays down, so
 // one tap is one press.
